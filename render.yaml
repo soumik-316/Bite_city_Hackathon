@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
