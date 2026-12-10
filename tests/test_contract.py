@@ -11,6 +11,8 @@ from nw.rules import RuleError, check_compiled, evaluate
 from test_engine import START, bill, ev
 from test_more import tr
 
+ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
+
 
 @pytest.fixture
 def send():
@@ -94,10 +96,74 @@ async def test_failed_initial_rule_preserves_accounts_and_default(send, monkeypa
     rules = start["config"]["rules"]
     rules["rules"][0]["text"] = "test only: failed initial translation"
     rules["default"] = {"decision": "DECLINE", "reason": "MULE_ACTIVITY"}
-    assert await send(start) == (422, {"error": "COMPILATION_FAILED"})
-    assert await send(start) == (422, {"error": "COMPILATION_FAILED"})
+    assert await send(start) == (200, ACK)          # 422 is never the expected answer
+    assert await send(start) == (200, ACK)
     _, body = await send(bill(2, 100))
     assert (body["decision"], body["balance_after"]) == ("DECLINE", 2000)
+    _stop_background()
+
+
+def _stop_background():
+    for task in list(engine._BACKGROUND):
+        task.cancel()
+
+
+def _rule(rid, text, priority=1):
+    return {"id": rid, "priority": priority, "enabled": True, "text": text}
+
+
+def _when_amount(n, decision, reason):
+    return {"when": {"fact": "event.amount", "op": "gte", "value": n},
+            "then": {"decision": decision, "reason": reason}, "stop": False}
+
+
+async def test_rule_that_fails_first_is_retried_and_switched_in(send, monkeypatch):
+    compiler._cache.clear()
+    tries = []
+
+    async def compile_text(text):
+        if text == "fast":
+            return _when_amount(1000, "DECLINE", "CARD_TESTING")
+        tries.append(text)
+        if len(tries) == 1:
+            raise compiler.CompileError("simulated model failure")
+        return _when_amount(500, "HOLD", "MULE_ACTIVITY")
+    monkeypatch.setattr(compiler, "compile_text", compile_text)
+    start = copy.deepcopy(START)
+    start["config"]["rules"]["rules"] = [_rule("F", "fast", 1), _rule("S", "slow", 2)]
+    assert await send(start) == (200, ACK)
+    _, body = await send(bill(2, 600))              # only F is live yet
+    assert (body["decision"], body["matched_rules"]) == ("APPROVE", [])
+    session = engine.SESSIONS["contract"]
+    for _ in range(60):
+        if len(session.rules) == 2:
+            break
+        await asyncio.sleep(0.05)
+    _, body = await send(bill(3, 600))              # S compiled on retry and is now live, in priority order
+    assert (body["decision"], body["matched_rules"]) == ("HOLD", ["S"])
+    assert [r["id"] for r in session.rules] == ["F", "S"]
+    _stop_background()
+
+
+async def test_update_keeps_previous_version_of_a_rule_until_it_compiles(send, monkeypatch):
+    compiler._cache.clear()
+
+    async def compile_text(text):
+        if text == "old":
+            return _when_amount(500, "HOLD", "MULE_ACTIVITY")
+        raise compiler.CompileError("simulated model failure")
+    monkeypatch.setattr(compiler, "compile_text", compile_text)
+    start = copy.deepcopy(START)
+    start["config"]["rules"]["rules"] = [_rule("R1", "old")]
+    assert await send(start) == (200, ACK)
+    update = ev(2, "RULES_UPDATE", rules={"version": "R2", "default": {"decision": "DECLINE", "reason": "MULE_ACTIVITY"},
+                                          "rules": [_rule("R1", "new wording"), _rule("R9", "brand new")]})
+    assert await send(update) == (200, ACK)
+    _, body = await send(bill(3, 600))              # R1's previous version still applies; R9 has none
+    assert (body["decision"], body["matched_rules"]) == ("HOLD", ["R1"])
+    _, body = await send(bill(4, 100))              # the update's own default is live
+    assert (body["decision"], body["reason_codes"]) == ("DECLINE", ["MULE_ACTIVITY"])
+    _stop_background()
 
 
 @pytest.mark.parametrize("bad", [

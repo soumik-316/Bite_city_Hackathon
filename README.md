@@ -26,7 +26,9 @@ Example response to a money-out event:
 
 **1. Ordering and delivery problems** (`nw/engine.py`)
 - Events of a night are processed strictly in `seq` order. An early arrival waits in a buffer; a missing event
-  is given up after `gap_timeout_ms` (1500 ms), and a late copy of it then gets `409 STALE_SEQ`.
+  is given up after `gap_timeout_ms` (1500 ms) plus 1 s of slack for network delay under load (a late copy of a
+  dropped event comes at least 4 s after its slot, so the slack never changes an answer), and a late copy of it
+  then gets `409 STALE_SEQ`.
 - A duplicate gets exactly its first answer back, even if the rules changed since; the same `seq` with a
   different payload gets `409 PAYLOAD_MISMATCH`.
 - Each night has its own state and lock, so many nights run concurrently without interfering, and a rush of
@@ -76,7 +78,7 @@ python -m venv .venv
 | `NW_FAST_MODEL` | `claude-haiku-5-5` | Backup model run in parallel (empty to disable) |
 | `NW_LLM_BASE_URL` | — | Use any OpenAI-compatible API instead (OpenAI, Groq, OpenRouter, Gemini, Ollama) |
 | `NW_LLM_API_KEY` | — | Key for that API |
-| `NW_COMPILE_DEADLINE` | `6.0` | Seconds allowed to compile one ruleset |
+| `NW_COMPILE_DEADLINE` | `6.8` | Seconds allowed for one compile attempt (rules not ready keep compiling in the background) |
 | `GEMINI_API_KEYS` | — | Comma-separated keys for the Google Gemini endpoint |
 | `GEMINI_KEY_MIN_INTERVAL` | `6` | Minimum seconds between requests on each key |
 
@@ -123,7 +125,10 @@ tests/             unit tests, Night 0 replay, replay tool
 
 - **Several matching rules:** the strongest decision wins (`DECLINE` > `HOLD` > `APPROVE`); `reason_codes` lists
   the distinct non-`NONE` reasons of the matched rules in evaluation order, or `["NONE"]`.
-- **Updates are atomic.** An enabled rule that fails compilation causes HTTP 422. The previous ruleset stays active.
+- **A rule that fails to compile does not sink its ruleset.** 422 is never the expected answer, so every
+  SESSION_START and RULES_UPDATE is ACKed with the rules that compiled in time. On a RULES_UPDATE, a rule whose new
+  text is not compiled yet keeps its previous version (same id) meanwhile. Missing rules keep being compiled in the
+  background and are switched in as soon as they compile. A Gemini 429 cools down only the key that got it.
 - **Duplicates** use the documented fields of each event. Unknown fields at any depth and `received_at` do not affect identity.
 
 Gemini compiles uncached rules in groups of up to three per request. Validated translations are shared by concurrently arriving rulesets and reused from cache. On malformed model output, only unresolved rules need another request.

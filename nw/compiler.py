@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from .features import BUILTINS, FEATURES, describe
@@ -36,7 +37,7 @@ if os.environ.get("GEMINI_API_KEYS") and BASE_URL in ("", GEMINI_URL):
 MODEL = os.environ.get("NW_MODEL") or ("gemini-3.5-flash-lite" if _gemini else "gpt-4o-mini" if BASE_URL else "claude-sonnet-5-5")
 # Hedge: a faster model runs in parallel; its answer is used only if the main model has none by the deadline.
 FAST_MODEL = os.environ.get("NW_FAST_MODEL", "" if BASE_URL else "claude-haiku-5-5")
-DEADLINE_S = float(os.environ.get("NW_COMPILE_DEADLINE", "6.0"))
+DEADLINE_S = float(os.environ.get("NW_COMPILE_DEADLINE", "6.8"))
 
 EVENT_FIELDS = """event.type, event.amount, event.account_id, event.customer.id, event.customer.segment,
 event.customer.age_band, event.customer.account_age_days, event.customer.last_active_days,
@@ -146,7 +147,7 @@ async def _chat(model: str, messages: list[dict], budget: float, *, max_tokens: 
                 headers={"Authorization": f"Bearer {key}"},
                 json=body), timeout=budget)
             if _gemini and r.status_code == 429:
-                _gemini.throttle(r.headers.get("Retry-After"))
+                _gemini.throttle(key, r.headers.get("Retry-After"))
                 raise CompileError("Gemini quota cooldown")
             r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
@@ -320,10 +321,49 @@ async def compile_rule(rule: dict) -> dict:
         raise CompileError(str(e)) from e
 
 
+def _enabled(rs: dict) -> list[dict]:
+    """Enabled rules in evaluation order: priority, ties broken by id."""
+    return sorted((r for r in rs["rules"] if r["enabled"]), key=lambda r: (r["priority"], r["id"]))
+
+
 async def compile_ruleset(rs: dict) -> tuple[list[dict], dict]:
     """Compile enabled rules in priority order, breaking ties by ID."""
-    enabled = sorted((r for r in rs["rules"] if r["enabled"]), key=lambda r: (r["priority"], r["id"]))
+    enabled = _enabled(rs)
     if _gemini:
         _start_batches(enabled)
     compiled = await asyncio.gather(*(compile_rule(r) for r in enabled))
     return compiled, rs["default"]
+
+
+@dataclass
+class Job:
+    """A ruleset being compiled: its enabled rules in evaluation order, one task per rule, and its default."""
+    rules: list[dict]
+    tasks: list[asyncio.Task]
+    default: dict
+
+
+def _quiet(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()          # mark a failure as seen; callers read it through rule_result()
+
+
+def start_rule(rule: dict) -> asyncio.Task:
+    task = asyncio.ensure_future(compile_rule(rule))
+    task.add_done_callback(_quiet)
+    return task
+
+
+def start_ruleset(rs: dict) -> Job:
+    """Start compiling every enabled rule at once, so each rule that compiles in time can be used on its own."""
+    enabled = _enabled(rs)
+    if _gemini:
+        _start_batches(enabled)
+    return Job(enabled, [start_rule(r) for r in enabled], rs["default"])
+
+
+def rule_result(task: asyncio.Task) -> dict | None:
+    """The compiled rule, or None while it is still compiling or if it failed."""
+    if not task.done() or task.cancelled() or task.exception() is not None:
+        return None
+    return task.result()

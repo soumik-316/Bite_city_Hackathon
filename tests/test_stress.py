@@ -95,8 +95,11 @@ async def test_inflight_duplicate_and_failed_update(monkeypatch):
     duplicate = asyncio.create_task(send(update))
     await asyncio.sleep(0)
     gate.set()
-    assert await first == await duplicate == (422, {"error": "COMPILATION_FAILED"})
+    ack = (200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+    assert await first == await duplicate == ack     # B is left out (and retried); A works
     assert (await send(bill(3, 120)))[1]["decision"] == "HOLD"
+    for task in list(engine._BACKGROUND):
+        task.cancel()
 
 
 async def test_reported_predebit_balance():
@@ -121,7 +124,9 @@ async def test_key_pool():
     t = loop.time()
     assert await pool.acquire() == "a"
     assert loop.time() - t >= .019
-    pool.throttle("60")
+    pool.throttle("a", "60")
+    assert await pool.acquire() == "b"          # only the rate-limited key cools down
+    pool.throttle("b", "60")
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(pool.acquire(), .02)
 
