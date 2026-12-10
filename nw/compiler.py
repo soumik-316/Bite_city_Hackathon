@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
 from typing import Any
 
 from .features import BUILTINS, FEATURES, describe
@@ -321,49 +320,10 @@ async def compile_rule(rule: dict) -> dict:
         raise CompileError(str(e)) from e
 
 
-def _enabled(rs: dict) -> list[dict]:
-    """Enabled rules in evaluation order: priority, ties broken by id."""
-    return sorted((r for r in rs["rules"] if r["enabled"]), key=lambda r: (r["priority"], r["id"]))
-
-
 async def compile_ruleset(rs: dict) -> tuple[list[dict], dict]:
     """Compile enabled rules in priority order, breaking ties by ID."""
-    enabled = _enabled(rs)
+    enabled = sorted((r for r in rs["rules"] if r["enabled"]), key=lambda r: (r["priority"], r["id"]))
     if _gemini:
         _start_batches(enabled)
     compiled = await asyncio.gather(*(compile_rule(r) for r in enabled))
     return compiled, rs["default"]
-
-
-@dataclass
-class Job:
-    """A ruleset being compiled: its enabled rules in evaluation order, one task per rule, and its default."""
-    rules: list[dict]
-    tasks: list[asyncio.Task]
-    default: dict
-
-
-def _quiet(task: asyncio.Task) -> None:
-    if not task.cancelled():
-        task.exception()          # mark a failure as seen; callers read it through rule_result()
-
-
-def start_rule(rule: dict) -> asyncio.Task:
-    task = asyncio.ensure_future(compile_rule(rule))
-    task.add_done_callback(_quiet)
-    return task
-
-
-def start_ruleset(rs: dict) -> Job:
-    """Start compiling every enabled rule at once, so each rule that compiles in time can be used on its own."""
-    enabled = _enabled(rs)
-    if _gemini:
-        _start_batches(enabled)
-    return Job(enabled, [start_rule(r) for r in enabled], rs["default"])
-
-
-def rule_result(task: asyncio.Task) -> dict | None:
-    """The compiled rule, or None while it is still compiling or if it failed."""
-    if not task.done() or task.cancelled() or task.exception() is not None:
-        return None
-    return task.result()

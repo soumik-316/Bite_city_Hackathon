@@ -95,11 +95,9 @@ async def test_inflight_duplicate_and_failed_update(monkeypatch):
     duplicate = asyncio.create_task(send(update))
     await asyncio.sleep(0)
     gate.set()
-    ack = (200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
-    assert await first == await duplicate == ack     # B is left out (and retried); A works
+    assert await first == await duplicate == (422, {"error": "COMPILATION_FAILED"})
     assert (await send(bill(3, 120)))[1]["decision"] == "HOLD"
-    for task in list(engine._BACKGROUND):
-        task.cancel()
+
 
 
 async def test_reported_predebit_balance():
