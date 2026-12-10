@@ -5,6 +5,8 @@ LLM prompt, so the engine and the compiler can never disagree about what a keywo
 """
 from __future__ import annotations
 
+from bisect import bisect_left
+from operator import attrgetter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
@@ -152,7 +154,8 @@ def compute_feature(spec: Spec, cur: dict, cur_t: int, history: list[Hist]) -> A
         return None
 
     lo = cur_t - spec.window * 60
-    items = [h.e for h in history if lo <= h.t <= cur_t and match(h.e)]
+    first = bisect_left(history, lo, key=attrgetter("t"))
+    items = [h.e for h in history[first:] if h.t <= cur_t and match(h.e)]
     if spec.inc and match(cur):
         items.append(cur)
 

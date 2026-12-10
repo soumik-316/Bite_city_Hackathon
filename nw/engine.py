@@ -28,6 +28,7 @@ class Item:
     event: dict
     payload: str                       # canonical JSON, for duplicate detection
     future: asyncio.Future
+    arrived: float
     compile_task: Optional[asyncio.Task] = None
 
 
@@ -105,14 +106,16 @@ async def handle(raw: bytes) -> tuple[int, dict]:
     if sess is None:
         sess = SESSIONS.setdefault(sid, Session(sid))
         # (another SESSION_START could have raced us; fall through and let the dup logic in drain decide)
-    item = Item(ev, payload, asyncio.get_running_loop().create_future())
+    loop = asyncio.get_running_loop()
+    item = Item(ev, payload, loop.create_future(), loop.time())
     if typ == "SESSION_START":
         sess.gap_ms = ev["config"]["gap_timeout_ms"]
         item.compile_task = asyncio.ensure_future(_safe_compile(ev["config"]["rules"]))
     elif typ == "RULES_UPDATE":
         item.compile_task = asyncio.ensure_future(_safe_compile(ev["rules"]))
     sess.buffer[seq] = item
-    await drain(sess)
+    if not sess.lock.locked():
+        asyncio.create_task(drain(sess))
     return await _wait(item)
 
 
@@ -138,12 +141,13 @@ async def drain(s: Session) -> None:
         progressed = False
         while s.next_seq in s.buffer:
             seq = s.next_seq
-            item = s.buffer.pop(seq)
+            item = s.buffer[seq]
             try:
                 status, body = await process(s, item)
             except Exception:  # noqa: BLE001 - never let one event stall the night
                 log.exception("process failed for %s seq %s", s.sid, seq)
-                status, body = 200, dict(ACK)
+                status, body = err(500, "INTERNAL_ERROR")
+            del s.buffer[seq]
             s.results[seq] = (item.payload, status, body)
             s.next_seq = seq + 1
             if not item.future.done():
@@ -163,7 +167,8 @@ def _arm(s: Session, progressed: bool) -> None:
     if s.timer:
         s.timer.cancel()
     loop = asyncio.get_running_loop()
-    s.timer = loop.call_later(s.gap_ms / 1000.0, lambda: asyncio.ensure_future(_force(s)))
+    deadline = min(item.arrived for item in s.buffer.values()) + s.gap_ms / 1000
+    s.timer = loop.call_at(deadline, lambda: asyncio.create_task(_force(s)))
 
 
 async def _force(s: Session) -> None:
@@ -230,7 +235,7 @@ def _money_out(s: Session, ev: dict, t: int) -> tuple[int, dict]:
         return 200, {"decision": "DECLINE", "reason_codes": ["INSUFFICIENT_FUNDS"], **base, "balance_after": avail,
                      "explanation": f"DECLINE: available balance {avail} is lower than the amount {amt}."}
 
-    cache: dict[str, Any] = {}
+    cache: dict[str, Any] = {"account.balance": avail}
 
     def fact(name: str) -> Any:
         if name not in cache:

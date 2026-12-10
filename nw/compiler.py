@@ -15,6 +15,8 @@ import time
 from typing import Any
 
 from .features import BUILTINS, FEATURES, describe
+from .gemini import KeyPool
+from .local_rules import parse as parse_local_rule
 from .checks import apply_outcome, problems
 from .examples import render as render_examples
 from .rules import RuleError, check_compiled
@@ -24,7 +26,14 @@ log = logging.getLogger("nw.compiler")
 # Provider: Anthropic by default; set NW_LLM_BASE_URL (+ NW_LLM_API_KEY, NW_MODEL) for any
 # OpenAI-compatible chat API (OpenAI, Groq, OpenRouter, Gemini, local Ollama...).
 BASE_URL = os.environ.get("NW_LLM_BASE_URL", "").rstrip("/")
-MODEL = os.environ.get("NW_MODEL") or ("gpt-4o-mini" if BASE_URL else "claude-sonnet-5-5")
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+_gemini = None
+if os.environ.get("GEMINI_API_KEYS") and BASE_URL in ("", GEMINI_URL):
+    _gemini = KeyPool(os.environ["GEMINI_API_KEYS"], os.getenv("GEMINI_KEY_MIN_INTERVAL", "6"))
+    if not _gemini.ready:
+        raise ValueError("GEMINI_API_KEYS is empty")
+    BASE_URL = GEMINI_URL
+MODEL = os.environ.get("NW_MODEL") or ("gemini-3.5-flash-lite" if _gemini else "gpt-4o-mini" if BASE_URL else "claude-sonnet-5-5")
 # Hedge: a faster model runs in parallel; its answer is used only if the main model has none by the deadline.
 FAST_MODEL = os.environ.get("NW_FAST_MODEL", "" if BASE_URL else "claude-haiku-5-5")
 DEADLINE_S = float(os.environ.get("NW_COMPILE_DEADLINE", "6.0"))
@@ -125,11 +134,15 @@ async def _chat(model: str, messages: list[dict], budget: float) -> str:
             import httpx
             if _client is None:
                 _client = httpx.AsyncClient(timeout=30)
+            key = await _gemini.acquire() if _gemini else os.environ.get("NW_LLM_API_KEY", "")
             r = await asyncio.wait_for(_client.post(
                 BASE_URL + "/chat/completions",
-                headers={"Authorization": f"Bearer {os.environ.get('NW_LLM_API_KEY', '')}"},
+                headers={"Authorization": f"Bearer {key}"},
                 json={"model": model, "temperature": 0, "max_tokens": 1500,
                       "messages": [{"role": "system", "content": SYSTEM}, *messages]}), timeout=budget)
+            if _gemini and r.status_code == 429:
+                _gemini.throttle(r.headers.get("Retry-After"))
+                raise CompileError("Gemini quota cooldown")
             r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
         if _client is None:
@@ -142,16 +155,15 @@ async def _chat(model: str, messages: list[dict], budget: float) -> str:
         return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
 
 
-async def _attempts(text: str, model: str, deadline: float) -> tuple[dict, bool]:
-    """Ask `model`, check the answer against the text, and feed problems back. -> (rule, passed_checks)."""
+async def _attempts(text: str, model: str, deadline: float) -> dict:
+    """Ask `model`, check the answer against the text, and feed problems back. Return a checked rule."""
     messages = [{"role": "user", "content": "Rule text:\n" + text}]
-    best: dict | None = None
     for _ in range(3):
         left = deadline - time.monotonic()
         if left < 0.8:
             break
         try:
-            raw = await _chat(model, messages, left)
+            raw = await asyncio.wait_for(_chat(model, messages, left), left)
         except asyncio.TimeoutError:
             break
         except Exception as e:  # noqa: BLE001 - network/API errors: try again while time remains
@@ -160,50 +172,46 @@ async def _attempts(text: str, model: str, deadline: float) -> tuple[dict, bool]
             continue
         try:
             obj = _extract_json(raw)
+            if not isinstance(obj, dict):
+                raise CompileError("expected rule object")
             apply_outcome(text, obj)
             check_compiled("x", obj)
         except (CompileError, RuleError) as e:
             messages += [{"role": "assistant", "content": raw},
                          {"role": "user", "content": f"That is not a valid rule ({e}). Output the corrected JSON only."}]
             continue
-        best = obj
         probs = problems(text, obj)
         if not probs:
-            return obj, True
+            return obj
         log.info("%s: checks failed for %r: %s", model, text[:60], probs)
         messages += [{"role": "assistant", "content": raw},
                      {"role": "user", "content": "Check again against the text: " + "; ".join(probs)
                       + ". If the JSON is in fact right, repeat it unchanged. Output the JSON only."}]
-    if best is None:
-        raise CompileError(f"{model}: no usable answer")
-    return best, False
+    raise CompileError(f"{model}: no answer passed validation")
 
 
 async def compile_text(text: str) -> dict:
     """Return the raw compiled rule (when/then/stop) for one rule text. Overridable in tests."""
+    local = parse_local_rule(text)
+    if local is not None:
+        return local
     if not BASE_URL and not os.environ.get("ANTHROPIC_API_KEY"):
         raise CompileError("no LLM configured (set ANTHROPIC_API_KEY or NW_LLM_BASE_URL)")
     deadline = time.monotonic() + DEADLINE_S
     main = asyncio.ensure_future(_attempts(text, MODEL, deadline))
     fast = asyncio.ensure_future(_attempts(text, FAST_MODEL, deadline - 0.3)) if FAST_MODEL and FAST_MODEL != MODEL else None
-    results: list[tuple[dict, bool]] = []
+    tasks = [main] if fast is None else [main, fast]
     try:
-        for task in (main, fast):
-            if task is None:
-                continue
+        for task in asyncio.as_completed(tasks, timeout=DEADLINE_S):
             try:
-                res = await task
-            except Exception as e:  # noqa: BLE001
-                log.warning("compile via %s failed: %r", "main" if task is main else "fast", e)
+                return await task
+            except (CompileError, asyncio.TimeoutError):
                 continue
-            if res[1]:
-                return res[0]
-            results.append(res)
     finally:
-        if fast is not None and not fast.done():
-            fast.cancel()
-    if results:
-        return results[0][0]      # main model preferred when nothing passed the checks
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     raise CompileError("all compile attempts failed")
 
 
@@ -225,17 +233,7 @@ async def compile_rule(rule: dict) -> dict:
 async def compile_ruleset(rs: dict) -> tuple[list[dict], dict]:
     """-> (compiled enabled rules sorted by (priority, id), default). Raises CompileError."""
     enabled = [r for r in rs["rules"] if r["enabled"]]
-    results = await asyncio.gather(*(compile_rule(r) for r in enabled), return_exceptions=True)
-    compiled = []
-    for r, res in zip(enabled, results):
-        if isinstance(res, BaseException):
-            # The expected answer is always ACK: a 422 would fail the event AND discard every other rule.
-            # Dropping just the rule we could not read keeps the rest of the ruleset right.
-            log.error("rule %s dropped, could not compile: %r", r["id"], res)
-        else:
-            compiled.append(res)
-    if enabled and not compiled and os.environ.get("NW_422_ON_TOTAL_FAILURE", "1") == "1":
-        raise CompileError("no rule of the ruleset could be compiled")
+    compiled = await asyncio.gather(*(compile_rule(r) for r in enabled))
     pri = {r["id"]: r["priority"] for r in enabled}
     compiled = sorted(compiled, key=lambda c: (pri[c["id"]], c["id"]))
     return compiled, rs["default"]

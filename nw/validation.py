@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
 
 SEGMENTS = {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}
 AGE_BANDS = {"18-25", "26-35", "36-45", "46-59", "60+"}
@@ -119,7 +119,7 @@ def validate_envelope(ev: dict) -> None:
         raise Bad("INVALID_FIELD")
     if ev["type"] not in TYPES:
         raise Bad("UNKNOWN_TYPE")
-    if not _ts(ev["ts"]) or not _ts(ev["received_at"]):
+    if not _ts(ev["ts"]) or not _ts(ev["received_at"]) or ev["received_at"] < ev["ts"]:
         raise Bad("INVALID_FIELD")
 
 
