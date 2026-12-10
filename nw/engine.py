@@ -4,13 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
-from .compiler import CompileError, compile_ruleset
+from .compiler import compile_ruleset
 from .features import Hist, dhaka_dt, resolve_fact
 from .rules import SEVERITY, evaluate
-from .validation import MONEY_IN, MONEY_OUT, MONEY_TYPES, Bad, parse_ts, validate_body, validate_envelope
+from .validation import MONEY_IN, MONEY_OUT, Bad, parse_ts, project_event, validate_body, validate_envelope
 
 log = logging.getLogger("nw.engine")
 
@@ -28,6 +28,7 @@ class Item:
     event: dict
     payload: str                       # canonical JSON, for duplicate detection
     future: asyncio.Future
+    arrived: float
     compile_task: Optional[asyncio.Task] = None
 
 
@@ -43,17 +44,16 @@ class Session:
         self.gap_ms = DEFAULT_GAP_MS
         self.hold_capacity = 0
         self.avail: dict[str, int] = {}
+        self.accounts: dict[str, str] = {}
+        self.last_ts = ""
         self.frozen: set[str] = set()
         self.holds: dict[int, dict] = {}
         self.hold_used: dict[str, int] = {}
         self.fraud_payees: set[str] = set()
+        self.transfer_payees: dict[int, str] = {}
         self.rules: list[dict] = []
         self.default: dict = {"decision": "APPROVE", "reason": "NONE"}
         self.ended = False
-
-    @property
-    def accounts(self) -> set:
-        return set(self.avail)
 
 
 SESSIONS: dict[str, Session] = {}
@@ -66,10 +66,14 @@ def canon(ev: dict) -> str:
 
 # --------------------------------------------------------------------------- HTTP-level entry
 
+def reject_constant(value: str) -> Any:
+    raise ValueError(f"Non-JSON constant: {value}")
+
+
 async def handle(raw: bytes) -> tuple[int, dict]:
     try:
-        ev = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+        ev = json.loads(raw, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
         return err(400, "MALFORMED_JSON")
     if not isinstance(ev, dict):
         return err(400, "MALFORMED_JSON")
@@ -83,7 +87,11 @@ async def handle(raw: bytes) -> tuple[int, dict]:
     if sess is None and typ != "SESSION_START":
         return err(400, "UNKNOWN_SESSION")
 
-    payload = canon(ev)
+    ev = project_event(ev)
+    try:
+        payload = canon(ev)
+    except RecursionError:
+        return err(400, "INVALID_FIELD")
     if sess is not None:
         # duplicates: same seq must carry the same payload, and gets the first answer
         done = sess.results.get(seq)
@@ -97,22 +105,32 @@ async def handle(raw: bytes) -> tuple[int, dict]:
         if seq < sess.next_seq:
             return err(409, "STALE_SEQ")
 
+    if (typ == "SESSION_START") != (seq == 1) or (sess is not None and sess.ended):
+        return err(400, "INVALID_FIELD")
+
     try:
         validate_body(ev, sess.accounts if sess is not None and typ != "SESSION_START" else None)
     except Bad as b:
         return err(400, b.code)
 
     if sess is None:
-        sess = SESSIONS.setdefault(sid, Session(sid))
-        # (another SESSION_START could have raced us; fall through and let the dup logic in drain decide)
-    item = Item(ev, payload, asyncio.get_running_loop().create_future())
+        sess = SESSIONS[sid] = Session(sid)
+        sess.accounts = {a["account_id"]: a["customer_id"] for a in ev["config"]["accounts"]}
+    elif ev["ts"] <= sess.last_ts or any(
+        ev["ts"] == pending.event["ts"] or (seq < other) != (ev["ts"] < pending.event["ts"])
+        for other, pending in sess.buffer.items()
+    ):
+        return err(400, "INVALID_FIELD")
+    loop = asyncio.get_running_loop()
+    item = Item(ev, payload, loop.create_future(), loop.time())
     if typ == "SESSION_START":
         sess.gap_ms = ev["config"]["gap_timeout_ms"]
         item.compile_task = asyncio.ensure_future(_safe_compile(ev["config"]["rules"]))
     elif typ == "RULES_UPDATE":
         item.compile_task = asyncio.ensure_future(_safe_compile(ev["rules"]))
     sess.buffer[seq] = item
-    await drain(sess)
+    if not sess.lock.locked():
+        asyncio.create_task(drain(sess))
     return await _wait(item)
 
 
@@ -126,7 +144,8 @@ async def _safe_compile(rs: dict):
 
 async def _wait(item: Item) -> tuple[int, dict]:
     try:
-        return await asyncio.wait_for(asyncio.shield(item.future), WAIT_LIMIT_S)
+        return await asyncio.wait_for(asyncio.shield(item.future),
+                                      max(0, item.arrived + WAIT_LIMIT_S - asyncio.get_running_loop().time()))
     except asyncio.TimeoutError:
         return err(504, "TIMEOUT")
 
@@ -135,44 +154,39 @@ async def _wait(item: Item) -> tuple[int, dict]:
 
 async def drain(s: Session) -> None:
     async with s.lock:
-        progressed = False
-        while s.next_seq in s.buffer:
-            seq = s.next_seq
-            item = s.buffer.pop(seq)
-            try:
-                status, body = await process(s, item)
-            except Exception:  # noqa: BLE001 - never let one event stall the night
-                log.exception("process failed for %s seq %s", s.sid, seq)
-                status, body = 200, dict(ACK)
-            s.results[seq] = (item.payload, status, body)
-            s.next_seq = seq + 1
-            if not item.future.done():
-                item.future.set_result((status, body))
-            progressed = True
-        _arm(s, progressed)
-
-
-def _arm(s: Session, progressed: bool) -> None:
-    if not s.buffer:
-        if s.timer:
+        loop = asyncio.get_running_loop()
+        if s.timer is not None:
             s.timer.cancel()
             s.timer = None
-        return
-    if s.timer and not progressed:
-        return
-    if s.timer:
-        s.timer.cancel()
-    loop = asyncio.get_running_loop()
-    s.timer = loop.call_later(s.gap_ms / 1000.0, lambda: asyncio.ensure_future(_force(s)))
-
-
-async def _force(s: Session) -> None:
-    """Gap timeout: give up on the missing seq(s) and carry on with what we hold."""
-    s.timer = None
-    async with s.lock:          # never skip while an event is still being processed
-        if s.buffer and s.next_seq not in s.buffer:
-            s.next_seq = min(s.buffer)
-    await drain(s)
+        while s.buffer:
+            seq = s.next_seq
+            item = s.buffer.get(seq)
+            if item is None:
+                deadline = min(entry.arrived for entry in s.buffer.values()) + s.gap_ms / 1000
+                if deadline > loop.time():
+                    s.timer = loop.call_at(deadline, lambda: asyncio.create_task(drain(s)))
+                    return
+                s.next_seq = min(s.buffer)
+                continue
+            try:
+                if s.ended:
+                    status, body = err(400, "INVALID_FIELD")
+                    if item.compile_task is not None:
+                        item.compile_task.cancel()
+                elif item.arrived + WAIT_LIMIT_S <= loop.time():
+                    status, body = err(504, "TIMEOUT")
+                    if item.compile_task is not None:
+                        item.compile_task.cancel()
+                else:
+                    status, body = await process(s, item)
+                    s.last_ts = item.event["ts"]
+            except Exception:
+                log.exception("process failed for %s seq %s", s.sid, seq)
+                status, body = err(500, "INTERNAL_ERROR")
+            del s.buffer[seq]
+            s.results[seq] = (item.payload, status, body)
+            s.next_seq = seq + 1
+            item.future.set_result((status, body))
 
 
 # --------------------------------------------------------------------------- pipeline
@@ -183,25 +197,37 @@ async def process(s: Session, item: Item) -> tuple[int, dict]:
     t = int(parse_ts(ev["ts"]).timestamp())
     result: tuple[int, dict]
 
+    compiled = None
+    if item.compile_task is not None:
+        # A queued update only gets the remaining budget of its original delivery.
+        remaining = item.arrived + WAIT_LIMIT_S - asyncio.get_running_loop().time()
+        try:
+            compiled = await asyncio.wait_for(item.compile_task, max(0, remaining - 0.05))
+        except asyncio.TimeoutError:
+            pass
+
     if typ == "SESSION_START":
         cfg = ev["config"]
         s.hold_capacity = cfg["hold_capacity_per_hour"]
         s.gap_ms = cfg["gap_timeout_ms"]
         s.avail = {a["account_id"]: a["balance"] for a in cfg["accounts"]}
-        res = await item.compile_task
         s.default = cfg["rules"]["default"]
-        s.rules = res[0] if res else []
-        result = (200, dict(ACK)) if res else err(422, "COMPILATION_FAILED")
+        s.rules = compiled[0] if compiled else []
+        result = (200, dict(ACK)) if compiled else err(422, "COMPILATION_FAILED")
     elif typ == "RULES_UPDATE":
-        res = await item.compile_task
-        if res:
-            s.rules, s.default = res
+        if compiled:
+            s.rules, s.default = compiled
             result = (200, dict(ACK))
         else:
             result = err(422, "COMPILATION_FAILED")
     elif typ == "SESSION_END":
         s.ended = True
+        s.history.clear()
+        s.holds.clear()
+        s.transfer_payees.clear()
+        s.rules.clear()
         result = (200, dict(ACK))
+        return result
     elif typ == "ANALYST_VERDICT":
         _verdict(s, ev)
         result = (200, dict(ACK))
@@ -215,6 +241,8 @@ async def process(s: Session, item: Item) -> tuple[int, dict]:
     else:
         result = (200, dict(ACK))
 
+    if typ == "TRANSFER":
+        s.transfer_payees[ev["seq"]] = ev["counterparty"]["account_id"]
     s.history.append(Hist(ev, t))
     return result
 
@@ -230,7 +258,7 @@ def _money_out(s: Session, ev: dict, t: int) -> tuple[int, dict]:
         return 200, {"decision": "DECLINE", "reason_codes": ["INSUFFICIENT_FUNDS"], **base, "balance_after": avail,
                      "explanation": f"DECLINE: available balance {avail} is lower than the amount {amt}."}
 
-    cache: dict[str, Any] = {}
+    cache: dict[str, Any] = {"account.balance": avail}
 
     def fact(name: str) -> Any:
         if name not in cache:
@@ -255,6 +283,10 @@ def _money_out(s: Session, ev: dict, t: int) -> tuple[int, dict]:
     else:
         decision, reasons = s.default["decision"], [s.default["reason"]]
 
+    needed = dict.fromkeys(f for rule in s.rules for f in rule["facts"] if not f.startswith("event."))
+    facts = {f: fact(f) for f in needed}
+    ids = [m["id"] for m in matched]
+
     hour = dhaka_dt(t).strftime("%Y-%m-%dT%H")
     if decision == "HOLD":
         if s.hold_used.get(hour, 0) >= s.hold_capacity:
@@ -273,16 +305,8 @@ def _money_out(s: Session, ev: dict, t: int) -> tuple[int, dict]:
     elif decision == "HOLD":
         s.avail[acct] -= amt
         cp = ev["counterparty"]["account_id"] if ev["type"] == "TRANSFER" and ev["rail"] == "INTERNAL" else None
-        s.holds[ev["seq"]] = {"account": acct, "amount": amt, "internal_to": cp, "open": True}
+        s.holds[ev["seq"]] = {"account": acct, "amount": amt, "internal_to": cp}
 
-    needed: list[str] = []
-    for r in s.rules:
-        for f in r["facts"]:
-            if f not in needed and not f.startswith("event."):
-                needed.append(f)
-    facts = {f: fact(f) for f in needed}
-
-    ids = [m["id"] for m in matched]
     expl = (f"{decision} by {', '.join(ids) if ids else 'default'} ({', '.join(reasons)}); facts: "
             + ", ".join(f"{k}={json.dumps(v)}" for k, v in facts.items()) + ".")
     return 200, {"decision": decision, "reason_codes": reasons, "matched_rules": ids, "actions": actions,
@@ -298,15 +322,11 @@ def _credit_internal(s: Session, ev: dict, amt: int) -> None:
 
 def _verdict(s: Session, ev: dict) -> None:
     ref, verdict = ev["ref_seq"], ev["verdict"]
-    hold = s.holds.get(ref)
-    if hold and hold["open"]:
-        hold["open"] = False
+    hold = s.holds.pop(ref, None)
+    if hold:
         if verdict == "FRAUD":
             s.avail[hold["account"]] += hold["amount"]
         elif hold["internal_to"] in s.avail:
             s.avail[hold["internal_to"]] += hold["amount"]
-    if verdict == "FRAUD":
-        for h in s.history:
-            if h.e["seq"] == ref and h.e["type"] == "TRANSFER":
-                s.fraud_payees.add(h.e["counterparty"]["account_id"])
-                break
+    if verdict == "FRAUD" and ref in s.transfer_payees:
+        s.fraud_payees.add(s.transfer_payees[ref])

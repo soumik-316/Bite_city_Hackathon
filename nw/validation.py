@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
 
 SEGMENTS = {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}
 AGE_BANDS = {"18-25", "26-35", "36-45", "46-59", "60+"}
@@ -29,7 +29,7 @@ def parse_ts(s: Any) -> Optional[datetime]:
 def _int(v): return isinstance(v, int) and not isinstance(v, bool)
 def _pos(v): return _int(v) and v > 0
 def _nonneg(v): return _int(v) and v >= 0
-def _str(v): return isinstance(v, str)
+def _str(v): return isinstance(v, str) and not re.search(r"[\ud800-\udfff]", v)
 def _bool(v): return isinstance(v, bool)
 def _ts(v): return parse_ts(v) is not None
 def _enum(*vals):
@@ -79,7 +79,13 @@ TYPES: dict[str, dict] = {
     "SIM_SWAP": {"customer": CUSTOMER},
     "TRANSFER": {**MONEY, "rail": _enum(*RAILS), "device_id": _str, "geo": _str, "counterparty": COUNTERPARTY},
 }
-OPTIONAL = {"memo": lambda v: v is None or isinstance(v, str)}
+# The Rule Language also reads a LOGIN amount and an MFS cash-out device when supplied.
+OPTIONAL = {
+    "LOGIN": {"amount": _int},
+    "MFS_CASHOUT": {"memo": _str, "device_id": _str},
+    "TRANSFER": {"memo": _str},
+}
+ENVELOPE = ("session_id", "seq", "type", "ts", "received_at")
 MONEY_TYPES = {"BILL_PAY", "CARD_TXN", "MFS_CASHOUT", "REMITTANCE_IN", "SALARY_CREDIT", "TRANSFER"}
 MONEY_IN = {"SALARY_CREDIT", "REMITTANCE_IN"}
 MONEY_OUT = {"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}
@@ -112,27 +118,44 @@ def _walk(obj: Any, schema: Any, mode: str, nullable_keys=("first_seen",)) -> No
 
 
 def validate_envelope(ev: dict) -> None:
-    for k in ("session_id", "seq", "type", "ts", "received_at"):
+    for k in ENVELOPE:
         if k not in ev or ev[k] is None:
             raise Bad("MISSING_FIELD")
-    if not isinstance(ev["session_id"], str) or not ev["session_id"] or not _pos(ev["seq"]) or not isinstance(ev["type"], str):
+    if not _str(ev["session_id"]) or not ev["session_id"] or not _pos(ev["seq"]) or not isinstance(ev["type"], str):
         raise Bad("INVALID_FIELD")
     if ev["type"] not in TYPES:
         raise Bad("UNKNOWN_TYPE")
-    if not _ts(ev["ts"]) or not _ts(ev["received_at"]):
+    if not _ts(ev["ts"]) or not _ts(ev["received_at"]) or ev["received_at"] < ev["ts"]:
         raise Bad("INVALID_FIELD")
 
 
-def validate_body(ev: dict, accounts: Optional[set]) -> None:
+def _project(value: Any, schema: Any) -> Any:
+    """Discard undocumented fields, keeping malformed known fields for validation."""
+    if isinstance(schema, dict) and isinstance(value, dict):
+        return {k: _project(value[k], sub) for k, sub in schema.items() if k in value}
+    if isinstance(schema, tuple) and isinstance(value, list):
+        return [_project(item, schema[1]) for item in value]
+    return value
+
+
+def project_event(ev: dict) -> dict:
+    typ = ev["type"]
+    return _project(ev, dict.fromkeys(ENVELOPE) | TYPES[typ] | OPTIONAL.get(typ, {}))
+
+
+def validate_body(ev: dict, accounts: Optional[dict[str, str]]) -> None:
     schema = TYPES[ev["type"]]
     _walk(ev, schema, "missing")
     _walk(ev, schema, "invalid")
-    if "memo" in ev and not OPTIONAL["memo"](ev["memo"]):
-        raise Bad("INVALID_FIELD")
+    for key, check in OPTIONAL.get(ev["type"], {}).items():
+        if ev.get(key) is not None and not check(ev[key]):
+            raise Bad("INVALID_FIELD")
     if ev["type"] == "SESSION_START":
         cfg = ev["config"]
         ids = [a["account_id"] for a in cfg["accounts"]]
         if len(set(ids)) != len(ids):
+            raise Bad("INVALID_FIELD")
+        if cfg["night_end"] < cfg["night_start"]:
             raise Bad("INVALID_FIELD")
         _unique_rule_ids(cfg["rules"])
     elif ev["type"] == "RULES_UPDATE":
@@ -140,8 +163,14 @@ def validate_body(ev: dict, accounts: Optional[set]) -> None:
     if accounts is not None and ev["type"] in MONEY_TYPES:
         if ev["account_id"] not in accounts:
             raise Bad("UNKNOWN_ACCOUNT")
-        if ev["type"] == "TRANSFER" and ev["rail"] == "INTERNAL" and ev["counterparty"]["account_id"] not in accounts:
-            raise Bad("UNKNOWN_ACCOUNT")
+        if ev["type"] == "TRANSFER" and ev["rail"] == "INTERNAL":
+            payee = ev["counterparty"]["account_id"]
+            if payee not in accounts:
+                raise Bad("UNKNOWN_ACCOUNT")
+            if payee == ev["account_id"]:
+                raise Bad("INVALID_FIELD")
+        if accounts[ev["account_id"]] != ev["customer"]["id"]:
+            raise Bad("INVALID_FIELD")
 
 
 def _unique_rule_ids(rs: dict) -> None:

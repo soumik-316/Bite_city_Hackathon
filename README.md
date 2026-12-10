@@ -48,7 +48,7 @@ history with the exact window, key and "current event counts" rules. Undefined k
 operator false except `is_missing`, priority order with `id` tie-break, and `stop` rules.
 
 **6. English → rule compilation** (`nw/compiler.py`, `nw/checks.py`, `nw/examples.py`)
-- An LLM translates each rule text, using a prompt generated from the same keyword table the engine runs,
+- A local grammar compiles recognised English clauses, including numeric amount comparisons. For other wording an LLM translates the rule text, using a prompt generated from the same keyword table the engine runs,
   plus worked examples of the desk's phrasing conventions.
 - Every answer is checked against the text before it is used: the fixed outcome words ("hold it",
   "as mule activity", "freeze the account", "don't check any further rules") set the outcome directly, and every
@@ -63,8 +63,8 @@ operator false except `is_missing`, priority order with `id` tie-break, and `sto
 ```bash
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt
-export ANTHROPIC_API_KEY=sk-ant-...
-.venv/bin/uvicorn nw.app:app --host 0.0.0.0 --port 8000
+# Add GEMINI_API_KEYS to .env first (comma-separated).
+.venv/bin/uvicorn nw.app:app --env-file .env --host 127.0.0.1 --port 8000
 ```
 
 ### Configuration
@@ -72,12 +72,13 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `ANTHROPIC_API_KEY` | — | Key for Claude (default provider) |
-| `NW_MODEL` | `claude-sonnet-5-5` | Main compile model |
+| `NW_MODEL` | Gemini: `gemini-3.5-flash-lite` | Main compile model |
 | `NW_FAST_MODEL` | `claude-haiku-5-5` | Backup model run in parallel (empty to disable) |
 | `NW_LLM_BASE_URL` | — | Use any OpenAI-compatible API instead (OpenAI, Groq, OpenRouter, Gemini, Ollama) |
 | `NW_LLM_API_KEY` | — | Key for that API |
 | `NW_COMPILE_DEADLINE` | `6.0` | Seconds allowed to compile one ruleset |
-| `NW_422_ON_TOTAL_FAILURE` | `1` | Answer 422 only when no rule of a ruleset compiles |
+| `GEMINI_API_KEYS` | — | Comma-separated keys for the Google Gemini endpoint |
+| `GEMINI_KEY_MIN_INTERVAL` | `6` | Minimum seconds between requests on each key |
 
 Example with Groq:
 
@@ -90,15 +91,16 @@ export NW_MODEL=llama-3.3-70b-versatile
 ## Test
 
 ```bash
-.venv/bin/python -m pytest                     # unit + Night 0 replay, LLM faked
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest                     # offline tests and Night 0 with the local parser
 .venv/bin/python tests/replay.py tests/data/Night_Watch_Night_0.json http://localhost:8000   # live server
 ```
 
 ## Deploy
 
-- **Render:** connect the repo; `render.yaml` and the `Dockerfile` are picked up. Set `ANTHROPIC_API_KEY`
+- **Render:** connect the repo; `render.yaml` and the `Dockerfile` are picked up. Set `GEMINI_API_KEYS`
   (or the `NW_LLM_*` variables) in the dashboard. The health check is `/health`.
-- **Any Docker host:** `docker build -t nightwatch . && docker run -p 8000:8000 -e ANTHROPIC_API_KEY=... nightwatch`
+- **Any Docker host:** `docker build -t nightwatch . && docker run -p 8000:8000 --env-file .env nightwatch`
 - **Heroku-style hosts:** `Procfile` is included.
 
 ## Project layout
@@ -109,7 +111,9 @@ nw/engine.py       sessions, ordering, idempotency, bank pipeline, analyst verdi
 nw/validation.py   request schema checks and error codes
 nw/features.py     keyword table: features and built-in facts
 nw/rules.py        condition evaluation and compiled-rule validation
-nw/compiler.py     English rule text -> compiled rule (LLM)
+nw/compiler.py     compile, check and cache rules
+nw/local_rules.py  deterministic parser for supported English clauses
+nw/gemini.py       per-key pacing and shared quota cooldown
 nw/checks.py       deterministic checks on compiled rules
 nw/examples.py     worked examples for the compiler prompt
 tests/             unit tests, Night 0 replay, replay tool
@@ -119,6 +123,13 @@ tests/             unit tests, Night 0 replay, replay tool
 
 - **Several matching rules:** the strongest decision wins (`DECLINE` > `HOLD` > `APPROVE`); `reason_codes` lists
   the distinct non-`NONE` reasons of the matched rules in evaluation order, or `["NONE"]`.
-- **A rule that cannot be compiled** is dropped and the ruleset is still acknowledged, because the expected
-  answer is always `ACK` and a `422` would discard every other rule. `422` is returned only if no rule compiles.
-- **Duplicates** are compared without `received_at`, which is network metadata.
+- **Updates are atomic.** An enabled rule that fails compilation causes HTTP 422. The previous ruleset stays active.
+- **Duplicates** use the documented fields of each event. Unknown fields at any depth and `received_at` do not affect identity.
+
+Gemini compiles uncached rules in groups of up to three per request. Validated translations are shared by concurrently arriving rulesets and reused from cache. On malformed model output, only unresolved rules need another request.
+
+Run one worker per service instance. Sessions and duplicate responses live in process memory. A restart clears them. On Gemini HTTP 429 the pool pauses all keys for the retry interval. The compile deadline also covers waiting for an available key.
+
+## Credits
+
+The service uses FastAPI, Uvicorn, HTTPX and the Anthropic SDK. Gemini provides model-based rule compilation in the local configuration. OpenAI Codex assisted with implementation and verification. Night 0 and the Night Watch specification are provided by the contest organisers.
