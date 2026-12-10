@@ -1,7 +1,7 @@
 """Parse a conservative subset of desk English. Unrecognised sentences go to the model."""
 import re
 
-from .checks import read_outcome
+from .checks import QUOTED, read_outcome
 from .validation import RAILS, SEGMENTS
 
 
@@ -15,7 +15,44 @@ def leaf(fact, op, value):
     return {"fact": fact, "op": op, "value": value}
 
 
-def atom(text):
+TEXT_FIELDS = {
+    "the memo": "event.memo",
+    "the merchant's category": "event.merchant.category",
+    "the merchant's country": "event.merchant.country",
+    "the biller category": "event.biller_category",
+    "the payee's name": "event.counterparty.name",
+    "the customer's home city": "event.customer.home_geo",
+}
+TEXT_FIELD = "|".join(map(re.escape, TEXT_FIELDS))
+QUOTE_REF = r"§([0-9]+)§"
+
+
+def text_condition(text, quotes):
+    match = re.fullmatch(rf"({TEXT_FIELD}) (?:is|equals|is not equal to|is something other than) (?:the string )?{QUOTE_REF}", text)
+    if match:
+        op = "neq" if " not " in text or " other than " in text else "eq"
+        return leaf(TEXT_FIELDS[match[1]], op, quotes[int(match[2])])
+    match = re.fullmatch(rf"({TEXT_FIELD}) is missing or null", text)
+    if match:
+        return leaf(TEXT_FIELDS[match[1]], "is_missing", None)
+    match = re.fullmatch(rf"({TEXT_FIELD}) contains any of these, ignoring case: (.+)", text)
+    if match and re.fullmatch(r"§[0-9]+§(?:(?:, (?:and )?| and )§[0-9]+§)*", match[2]):
+        return leaf(TEXT_FIELDS[match[1]], "contains_any", [quotes[int(i)] for i in re.findall(QUOTE_REF, match[2])])
+    return None
+
+
+
+def atom(text, quotes):
+    if text.startswith("it is not the case that "):
+        inner = atom(text.removeprefix("it is not the case that "), quotes)
+        return {"not": inner} if inner is not None else None
+    if text == "all of an empty list of conditions are met, which is always true":
+        return {"all": []}
+    if text == "any one of an empty list of conditions is met, which is never true":
+        return {"any": []}
+    text_rule = text_condition(text, quotes)
+    if text_rule is not None:
+        return text_rule
     rail = re.fullmatch(r"(?:the transfer is |it is |it's )?sent by ([a-z]+)", text)
     if rail and rail[1].upper() in RAILS:
         return leaf("event.rail", "eq", rail[1].upper())
@@ -49,7 +86,15 @@ def atom(text):
     return None
 
 
-def condition(text):
+def condition(text, quotes):
+    direct = atom(text, quotes)
+    if direct is not None:
+        return direct
+    if text.startswith("it is not the case that "):
+        inner = condition(text.removeprefix("it is not the case that "), quotes)
+        return {"not": inner} if inner is not None else None
+    for prefix in ("both ", "all of these: "):
+        text = text.removeprefix(prefix)
     # The grouped alternatives follow every required conjunct in this subset.
     text = text.replace(", and on top of both of those either ", ", and either ")
     parts = re.split(r"(?:, (?:and )?| and (?=either |the |their |this |it's ))(?![^()]*\))", text)
@@ -58,12 +103,12 @@ def condition(text):
         part = part.removeprefix("and ")
         if part.startswith("either "):
             choices = re.split(r" or (?=(?:the |this |it's |their ))", part[7:])
-            values = [atom(choice) for choice in choices]
+            values = [atom(choice, quotes) for choice in choices]
             if len(values) != 2 or None in values:
                 return None
             nodes.append({"any": values})
         else:
-            value = atom(part)
+            value = atom(part, quotes)
             if value is None:
                 return None
             nodes.append(value)
@@ -71,7 +116,15 @@ def condition(text):
 
 
 def parse(text):
-    words = " ".join(text.lower().replace("’", "'").split()).rstrip(".")
+    if "§" in text:
+        return None
+    quotes = []
+
+    def save_quote(match):
+        quotes.append(match[1] if match[1] is not None else match[2])
+        return f"§{len(quotes) - 1}§"
+
+    words = " ".join(QUOTED.sub(save_quote, text).lower().replace("’", "'").split()).rstrip(".")
     if words.startswith("if "):
         marks = re.split(r", (?:then )?(?=(?:decline|approve|hold) it\b)", words[3:], maxsplit=1)
         if len(marks) != 2:
@@ -89,7 +142,7 @@ def parse(text):
                         r"a social engineering scam|card testing|a dormant reactivation)|with no fraud reason)"
                         r"(?:(?:,| and) freeze the account)?,? and (?:don't check any further rules|keep checking the rest)", outcome):
         return None
-    when = condition(predicate)
+    when = condition(predicate, quotes)
     if when is None:
         return None
     result = read_outcome(outcome)

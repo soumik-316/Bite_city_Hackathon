@@ -14,7 +14,7 @@ from typing import Any, Iterator
 
 from .features import BUILTINS, FEATURES
 
-_QUOTE = re.compile(r'"([^"]*)"|“([^”]*)”')
+QUOTED = re.compile(r'"([^"]*)"|“([^”]*)”')
 _NUM = re.compile(r"(?<![\w.+\-])-?\d+(?![\w+]|[.\-]\d)")
 _ENUMLIKE = re.compile(r"^[A-Z0-9_+\-]+$")
 
@@ -30,11 +30,11 @@ _REASONS = (("ACCOUNT_TAKEOVER", r"account[\s-]+takeover"),
 
 
 def quoted(text: str) -> list[str]:
-    return [m.group(1) if m.group(1) is not None else m.group(2) for m in _QUOTE.finditer(text)]
+    return [m.group(1) if m.group(1) is not None else m.group(2) for m in QUOTED.finditer(text)]
 
 
 def unquoted(text: str) -> str:
-    return _QUOTE.sub(" ", text)
+    return QUOTED.sub(" ", text)
 
 
 def leaves(cond: Any) -> Iterator[dict]:

@@ -32,7 +32,7 @@ def _norm(s: str) -> str:
 def leaf(fv: Any, op: str, value: Any) -> bool:
     if op == "is_missing":
         return fv is None
-    if fv is None:
+    if not (isinstance(fv, (str, bool)) or is_num(fv)):
         return False
     if op in ("eq", "neq"):
         if not _same_type(fv, value):
@@ -81,16 +81,34 @@ def collect_facts(cond: dict, out: list[str]) -> None:
 def _check_cond(c: Any, depth: int = 0) -> dict:
     if not isinstance(c, dict) or depth > 12:
         raise RuleError("bad condition")
-    if "all" in c or "any" in c:
-        k = "all" if "all" in c else "any"
-        if not isinstance(c[k], list):
-            raise RuleError(f"{k} must be a list")
-        return {k: [_check_cond(x, depth + 1) for x in c[k]]}
-    if "not" in c:
+    if c.keys() in ({"all"}, {"any"}):
+        op, children = next(iter(c.items()))
+        if not isinstance(children, list):
+            raise RuleError(f"{op} must be a list")
+        return {op: [_check_cond(child, depth + 1) for child in children]}
+    if c.keys() == {"not"}:
         return {"not": _check_cond(c["not"], depth + 1)}
-    if not isinstance(c.get("fact"), str) or c.get("op") not in OPS:
+    fact, op = c.get("fact"), c.get("op")
+    if c.keys() - {"fact", "op", "value"} or not isinstance(fact, str) or not fact or op not in OPS:
         raise RuleError("bad leaf")
-    return {"fact": c["fact"], "op": c["op"], "value": c.get("value")}
+    if op == "is_missing":
+        return {"fact": fact, "op": op, "value": None}
+    if "value" not in c:
+        raise RuleError("missing comparison value")
+    value = c["value"]
+    if op in ("in", "not_in", "contains_any"):
+        if not isinstance(value, list):
+            raise RuleError(f"{op} requires an array")
+        if any(not isinstance(item, str) for item in value) and op == "contains_any":
+            raise RuleError("contains_any requires strings")
+        values = value
+    else:
+        if op in ("gt", "gte", "lt", "lte") and type(value) is not int:
+            raise RuleError(f"{op} requires an integer")
+        values = [value]
+    if any(item is not None and type(item) not in (int, str, bool) for item in values):
+        raise RuleError("comparison values must be JSON scalars")
+    return {"fact": fact, "op": op, "value": value}
 
 
 def check_compiled(rule_id: str, obj: Any) -> dict:
@@ -101,7 +119,9 @@ def check_compiled(rule_id: str, obj: Any) -> dict:
     if not isinstance(then, dict) or then.get("decision") not in DECISIONS or then.get("reason") not in REASONS:
         raise RuleError("bad outcome")
     decision = then["decision"]
-    freeze = bool(then.get("freeze", False)) and decision == "DECLINE"
+    freeze = then.get("freeze", False)
+    if not isinstance(freeze, bool) or (freeze and decision != "DECLINE"):
+        raise RuleError("bad freeze")
     stop = obj.get("stop")
     if not isinstance(stop, bool):
         raise RuleError("bad stop")

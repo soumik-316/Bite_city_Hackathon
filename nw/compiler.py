@@ -125,7 +125,7 @@ def _extract_json(text: str) -> Any:
         raise CompileError(f"bad JSON: {e}")
 
 
-async def _chat(model: str, messages: list[dict], budget: float) -> str:
+async def _chat(model: str, messages: list[dict], budget: float, *, max_tokens: int = 1500) -> str:
     global _client, _sem
     if _sem is None:
         _sem = asyncio.Semaphore(int(os.environ.get("NW_COMPILE_CONCURRENCY", "24")))
@@ -135,11 +135,16 @@ async def _chat(model: str, messages: list[dict], budget: float) -> str:
             if _client is None:
                 _client = httpx.AsyncClient(timeout=30)
             key = await _gemini.acquire() if _gemini else os.environ.get("NW_LLM_API_KEY", "")
+            body = {"model": model, "temperature": 0, "max_tokens": max_tokens,
+                    "messages": [{"role": "system", "content": SYSTEM}, *messages]}
+            if _gemini:
+                body["response_format"] = {"type": "json_object"}
+                if model.startswith("gemini-3"):
+                    body["reasoning_effort"] = "minimal"
             r = await asyncio.wait_for(_client.post(
                 BASE_URL + "/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
-                json={"model": model, "temperature": 0, "max_tokens": 1500,
-                      "messages": [{"role": "system", "content": SYSTEM}, *messages]}), timeout=budget)
+                json=body), timeout=budget)
             if _gemini and r.status_code == 429:
                 _gemini.throttle(r.headers.get("Retry-After"))
                 raise CompileError("Gemini quota cooldown")
@@ -149,7 +154,7 @@ async def _chat(model: str, messages: list[dict], budget: float) -> str:
             import anthropic
             _client = anthropic.AsyncAnthropic(max_retries=0)
         resp = await asyncio.wait_for(_client.messages.create(
-            model=model, max_tokens=1500,
+            model=model, max_tokens=max_tokens,
             system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
             messages=messages), timeout=budget)
         return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
@@ -176,7 +181,7 @@ async def _attempts(text: str, model: str, deadline: float) -> dict:
                 raise CompileError("expected rule object")
             apply_outcome(text, obj)
             check_compiled("x", obj)
-        except (CompileError, RuleError) as e:
+        except (CompileError, RuleError, RecursionError) as e:
             messages += [{"role": "assistant", "content": raw},
                          {"role": "user", "content": f"That is not a valid rule ({e}). Output the corrected JSON only."}]
             continue
@@ -191,7 +196,7 @@ async def _attempts(text: str, model: str, deadline: float) -> dict:
 
 
 async def compile_text(text: str) -> dict:
-    """Return the raw compiled rule (when/then/stop) for one rule text. Overridable in tests."""
+    """Translate one rule and return its condition, outcome and stop flag."""
     local = parse_local_rule(text)
     if local is not None:
         return local
@@ -215,25 +220,104 @@ async def compile_text(text: str) -> dict:
     raise CompileError("all compile attempts failed")
 
 
+def _key(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _track(key: str, future: asyncio.Future) -> None:
+    _inflight[key] = future
+    future.add_done_callback(lambda done: (_inflight.pop(key, None),
+                                           done.exception() if not done.cancelled() else None))
+
+
+async def _compile_batch(pending: dict[str, tuple[str, asyncio.Future]]) -> None:
+    """Resolve each pending text independently, within one Gemini request budget."""
+    deadline = time.monotonic() + DEADLINE_S
+    feedback = {}
+    try:
+        for _ in range(3):
+            jobs = [(key, text) for key, (text, future) in pending.items() if not future.done()]
+            if not jobs or (left := deadline - time.monotonic()) < 0.8:
+                break
+            tasks = {str(i): {"text": text, "feedback": feedback.get(key, "")}
+                     for i, (key, text) in enumerate(jobs)}
+            prompt = ("Batch mode overrides the one-rule output shape. Compile each entry independently. "
+                      "Return a JSON object keyed by the given indexes, whose values are the usual rule "
+                      "objects with when, then and stop. Do not use a wrapper.\n" + json.dumps(tasks))
+            try:
+                raw = await asyncio.wait_for(_chat(MODEL, [{"role": "user", "content": prompt}], left,
+                                                   max_tokens=min(7500, 750 * len(tasks))), left)
+                answers = _extract_json(raw)
+            except asyncio.TimeoutError:
+                break
+            except Exception as error:
+                log.warning("Gemini batch request failed (%s)", type(error).__name__)
+                await asyncio.sleep(0.2)
+                continue
+            for i, (key, text) in enumerate(jobs):
+                try:
+                    obj = answers.get(str(i)) if isinstance(answers, dict) else None
+                    if not isinstance(obj, dict):
+                        raise RuleError("missing rule object")
+                    apply_outcome(text, obj)
+                    check_compiled("check", obj)
+                    issues = problems(text, obj)
+                    if issues:
+                        raise RuleError("; ".join(issues))
+                except (RuleError, RecursionError) as error:
+                    feedback[key] = str(error)
+                    log.info("Gemini batch item %s needs repair: %s", i, error)
+                    continue
+                _cache[key] = obj
+                pending[key][1].set_result(obj)
+    finally:
+        for _, future in pending.values():
+            if not future.done():
+                future.set_exception(CompileError("no checked rule returned for this text"))
+
+
+def _start_batches(enabled: list[dict]) -> None:
+    fresh = {}
+    for rule in enabled:
+        text = rule["text"]
+        key = _key(text)
+        if key in _cache or key in _inflight or key in fresh:
+            continue
+        local = parse_local_rule(text)
+        if local is not None:
+            _cache[key] = local
+        else:
+            fresh[key] = text
+    if len(fresh) < 2:
+        return
+    entries = list(fresh.items())
+    loop = asyncio.get_running_loop()
+    batch_size = 3
+    for start in range(0, len(entries), batch_size):
+        pending = {key: (text, loop.create_future()) for key, text in entries[start:start + batch_size]}
+        for key, (_, future) in pending.items():
+            _track(key, future)
+        asyncio.create_task(_compile_batch(pending))
+
+
 async def compile_rule(rule: dict) -> dict:
-    key = hashlib.sha256(rule["text"].encode()).hexdigest()
+    key = _key(rule["text"])
     if key not in _cache:
-        fut = _inflight.get(key)
-        if fut is None:
-            fut = asyncio.ensure_future(compile_text(rule["text"]))
-            _inflight[key] = fut
-            fut.add_done_callback(lambda f, k=key: (_inflight.pop(k, None), f.exception() if not f.cancelled() else None))
-        _cache[key] = await asyncio.shield(fut)
+        future = _inflight.get(key)
+        if future is None:
+            future = asyncio.create_task(compile_text(rule["text"]))
+            _track(key, future)
+        _cache[key] = await asyncio.shield(future)
     try:
         return check_compiled(rule["id"], _cache[key])
     except RuleError as e:
-        raise CompileError(str(e))
+        raise CompileError(str(e)) from e
 
 
 async def compile_ruleset(rs: dict) -> tuple[list[dict], dict]:
-    """-> (compiled enabled rules sorted by (priority, id), default). Raises CompileError."""
-    enabled = [r for r in rs["rules"] if r["enabled"]]
+    """Compile enabled rules in priority order, breaking ties by ID."""
+    enabled = sorted((r for r in rs["rules"] if r["enabled"]), key=lambda r: (r["priority"], r["id"]))
+    if _gemini:
+        _start_batches(enabled)
     compiled = await asyncio.gather(*(compile_rule(r) for r in enabled))
-    pri = {r["id"]: r["priority"] for r in enabled}
-    compiled = sorted(compiled, key=lambda c: (pri[c["id"]], c["id"]))
     return compiled, rs["default"]

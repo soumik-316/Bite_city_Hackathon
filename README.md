@@ -124,7 +124,9 @@ tests/             unit tests, Night 0 replay, replay tool
 - **Several matching rules:** the strongest decision wins (`DECLINE` > `HOLD` > `APPROVE`); `reason_codes` lists
   the distinct non-`NONE` reasons of the matched rules in evaluation order, or `["NONE"]`.
 - **Updates are atomic.** An enabled rule that fails compilation causes HTTP 422. The previous ruleset stays active.
-- **Duplicates** are compared without `received_at`, which is network metadata.
+- **Duplicates** use the documented fields of each event. Unknown fields at any depth and `received_at` do not affect identity.
+
+Gemini compiles uncached rules in groups of up to three per request. Validated translations are shared by concurrently arriving rulesets and reused from cache. On malformed model output, only unresolved rules need another request.
 
 Run one worker per service instance. Sessions and duplicate responses live in process memory. A restart clears them. On Gemini HTTP 429 the pool pauses all keys for the retry interval. The compile deadline also covers waiting for an available key.
 
