@@ -17,7 +17,7 @@ from typing import Any
 from .features import BUILTINS, FEATURES, describe
 from .gemini import KeyPool
 from .local_rules import parse as parse_local_rule
-from .checks import apply_outcome, problems
+from .checks import apply_outcome, problems, read_outcome
 from .examples import render as render_examples
 from .rules import RuleError, check_compiled
 
@@ -241,9 +241,13 @@ async def _compile_batch(pending: dict[str, tuple[str, asyncio.Future]]) -> None
                 break
             tasks = {str(i): {"text": text, "feedback": feedback.get(key, "")}
                      for i, (key, text) in enumerate(jobs)}
+            outcomes = {key: read_outcome(text) for key, text in jobs}
+            conditions_only = all({"decision", "reason", "stop"} <= result.keys() for result in outcomes.values())
+            shape = ("Only return the CONDITION object itself per index. Omit outcome and stop. "
+                     if conditions_only else "Return the rule object with when, then and stop per index. ")
             prompt = ("Batch mode overrides the one-rule output shape. Compile each entry independently. "
-                      "Return a JSON object keyed by the given indexes, whose values are the usual rule "
-                      "objects with when, then and stop. Do not use a wrapper.\n" + json.dumps(tasks))
+                      "Return a compact JSON object keyed by the given indexes. " + shape
+                      + "Do not use a wrapper.\n" + json.dumps(tasks, ensure_ascii=False))
             try:
                 raw = await asyncio.wait_for(_chat(MODEL, [{"role": "user", "content": prompt}], left,
                                                    max_tokens=min(7500, 750 * len(tasks))), left)
@@ -259,6 +263,8 @@ async def _compile_batch(pending: dict[str, tuple[str, asyncio.Future]]) -> None
                     obj = answers.get(str(i)) if isinstance(answers, dict) else None
                     if not isinstance(obj, dict):
                         raise RuleError("missing rule object")
+                    if conditions_only:
+                        obj = {"when": obj.get("when", obj)}
                     apply_outcome(text, obj)
                     check_compiled("check", obj)
                     issues = problems(text, obj)

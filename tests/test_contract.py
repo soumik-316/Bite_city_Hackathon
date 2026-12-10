@@ -181,3 +181,16 @@ async def test_hold_capacity_dhaka_midnight(send):
     ]:
         status, result = await send(dict(bill(seq, 100), ts=timestamp, received_at=timestamp))
         assert (status, result["decision"], result["balance_after"]) == (200, expected, 2000 - 100 * (seq-1))
+
+
+@pytest.mark.parametrize(("condition", "fact", "op", "value"), [
+    ("the hour in Dhaka is at least 23", "txn.hour", "gte", 23),
+    ("the available account balance immediately before this event equals 80000 Taka", "account.balance", "eq", 80000),
+    ("the customer was last active no more than 50 days ago", "event.customer.last_active_days", "lte", 50),
+    ("the customer's age band is 60 or more", "event.customer.age_band", "eq", "60+"),
+    ('the payee\'s bank is none of these: "Eastern Bank", "  ব্যাংক  "', "event.counterparty.bank", "not_in", ["Eastern Bank", "  ব্যাংক  "]),
+    ("the largest amount among earlier transfers from the same account in the 90 minutes before this one is missing or null", "f.tr_max_90m", "is_missing", None),
+])
+def test_extended_local_parser(condition, fact, op, value):
+    rule = parse(f"If {condition}, hold it as mule activity, and keep checking the rest.")
+    assert rule["when"] == {"fact": fact, "op": op, "value": value}

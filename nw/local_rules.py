@@ -21,6 +21,7 @@ TEXT_FIELDS = {
     "the merchant's country": "event.merchant.country",
     "the biller category": "event.biller_category",
     "the payee's name": "event.counterparty.name",
+    "the payee's bank": "event.counterparty.bank",
     "the customer's home city": "event.customer.home_geo",
 }
 TEXT_FIELD = "|".join(map(re.escape, TEXT_FIELDS))
@@ -35,11 +36,24 @@ def text_condition(text, quotes):
     match = re.fullmatch(rf"({TEXT_FIELD}) is missing or null", text)
     if match:
         return leaf(TEXT_FIELDS[match[1]], "is_missing", None)
-    match = re.fullmatch(rf"({TEXT_FIELD}) contains any of these, ignoring case: (.+)", text)
-    if match and re.fullmatch(r"§[0-9]+§(?:(?:, (?:and )?| and )§[0-9]+§)*", match[2]):
-        return leaf(TEXT_FIELDS[match[1]], "contains_any", [quotes[int(i)] for i in re.findall(QUOTE_REF, match[2])])
+    match = re.fullmatch(rf"({TEXT_FIELD}) (contains any of these, ignoring case|is one of these|is none of these): (.+)", text)
+    if match and re.fullmatch(r"§[0-9]+§(?:(?:, (?:and )?| and )§[0-9]+§)*", match[3]):
+        op = {"contains any of these, ignoring case": "contains_any",
+              "is one of these": "in", "is none of these": "not_in"}[match[2]]
+        return leaf(TEXT_FIELDS[match[1]], op, [quotes[int(i)] for i in re.findall(QUOTE_REF, match[3])])
     return None
 
+
+
+NUMERIC_FIELDS = {
+    "the amount": "event.amount",
+    "amount": "event.amount",
+    "the available account balance immediately before this event": "account.balance",
+    "the available balance": "account.balance",
+    "the hour in dhaka": "txn.hour",
+    "the amount as a percentage of the customer's monthly outgoing average": "txn.amount_pct_of_monthly_avg",
+}
+NUMERIC_FIELD = "|".join(map(re.escape, NUMERIC_FIELDS))
 
 
 def atom(text, quotes):
@@ -62,13 +76,23 @@ def atom(text, quotes):
         if value in SEGMENTS:
             return leaf("event.customer.segment", "eq", value)
 
-    match = re.fullmatch(r"(?:the )?amount is (?:(at least|no more than|more than|less than) )?"
+    match = re.fullmatch(rf"({NUMERIC_FIELD}) (?:is|equals) (?:(at least|no more than|more than|less than) )?"
                          + NUMBER + r"(?: taka)?(?: (or more|or less))?", text)
     if match:
-        prefix, n, suffix = match.groups()
+        subject, prefix, n, suffix = match.groups()
         if prefix and suffix:
             return None
-        return leaf("event.amount", OPS.get(prefix or suffix, "eq"), int(n))
+        return leaf(NUMERIC_FIELDS[subject], OPS.get(prefix or suffix, "eq"), int(n))
+    match = re.fullmatch(r"the customer was last active (more than|less than|at least|no more than) " + NUMBER
+                         + r" days ago", text)
+    if match:
+        return leaf("event.customer.last_active_days", OPS[match[1]], int(match[2]))
+    if text in ("the customer's age band is 60 or more", "the customer is aged 60 or more"):
+        return leaf("event.customer.age_band", "eq", "60+")
+    match = re.fullmatch(r"the largest amount among earlier transfers from the same account in the "
+                         + NUMBER + r" minutes before this one is missing or null", text)
+    if match:
+        return leaf(f"f.tr_max_{int(match[1])}m", "is_missing", None)
     match = re.fullmatch(r"(?:the customer's (?:latest )?sim swap was|(?:the customer's|their) sim was swapped) "
                          + NUMBER + r" minutes ago or less", text)
     if match:
